@@ -3,6 +3,7 @@ import { renderQuotaLine } from './quota.mjs';
 import { renderContextSegment } from './context.mjs';
 import { renderActivitySegment } from './activity.mjs';
 import { renderModelSegment } from './model.mjs';
+import { renderTokenUsageSegment } from './tokenUsage.mjs';
 import { renderGoogleMiniLogo, renderGooglePixelLogo } from './brand.mjs';
 
 function parsePositiveInt(value, fallback) {
@@ -31,7 +32,7 @@ function padRightWidth(text, targetWidth) {
 
 function buildBottomLine(
   payload,
-  { barWidth, showTokens, model, brand, noColor, env, compactLimit }
+  { barWidth, showTokens, model, usage, brand, noColor, env, compactLimit }
 ) {
   const sep = style(' │ ', fgRgb(65, 72, 104), noColor);
   const context = renderContextSegment(payload, {
@@ -46,6 +47,9 @@ function buildBottomLine(
   if (model) {
     parts.push(model);
   }
+  if (usage) {
+    parts.push(usage);
+  }
   if (brand) {
     parts.push(brand.text);
   }
@@ -53,28 +57,68 @@ function buildBottomLine(
 }
 
 function getWidthVariants(barWidth, showTokens) {
-  const variants = [{ barWidth, showTokens }];
-  if (showTokens) {
-    variants.push({ barWidth, showTokens: false });
+  const raw = [{ barWidth, showTokens }];
+  if (barWidth > 12) {
+    raw.push({ barWidth: 12, showTokens });
   }
   if (barWidth > 10) {
-    variants.push({ barWidth: 10, showTokens: false });
+    raw.push({ barWidth: 10, showTokens });
+  }
+  if (showTokens) {
+    raw.push({ barWidth, showTokens: false });
+    if (barWidth > 12) {
+      raw.push({ barWidth: 12, showTokens: false });
+    }
+    if (barWidth > 10) {
+      raw.push({ barWidth: 10, showTokens: false });
+    }
   }
   if (barWidth > 8) {
-    variants.push({ barWidth: 8, showTokens: false });
+    raw.push({ barWidth: 8, showTokens: false });
   }
-  return variants;
+
+  const seen = new Set();
+  return raw.filter((v) => {
+    const key = `${v.barWidth}:${v.showTokens}`;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+function getUsageVariants(usage, compactUsage) {
+  if (!usage) {
+    return [null];
+  }
+  if (compactUsage && compactUsage !== usage) {
+    return [usage, compactUsage];
+  }
+  return [usage];
 }
 
 function renderResponsiveBottomLine(
   payload,
-  { barWidth, showTokens, model, brand, terminalWidth, noColor, env, compactLimit }
+  {
+    barWidth,
+    showTokens,
+    model,
+    usage,
+    compactUsage,
+    brand,
+    terminalWidth,
+    noColor,
+    env,
+    compactLimit,
+  }
 ) {
   if (terminalWidth <= 0) {
     return buildBottomLine(payload, {
       barWidth,
       showTokens,
       model,
+      usage,
       brand,
       noColor,
       env,
@@ -83,51 +127,47 @@ function renderResponsiveBottomLine(
   }
 
   const variants = getWidthVariants(barWidth, showTokens);
+  const usageVariants = getUsageVariants(usage, compactUsage);
 
+  const combos = [];
+  if (model && usage && brand) {
+    combos.push({ model, useUsage: true, brand });
+  }
+  if (model && usage) {
+    combos.push({ model, useUsage: true, brand: null });
+  }
   if (model && brand) {
-    for (const cfg of variants) {
-      const candidate = buildBottomLine(payload, {
-        ...cfg,
-        model,
-        brand,
-        noColor,
-        env,
-        compactLimit,
-      });
-      if (displayWidth(candidate) <= terminalWidth) {
-        return candidate;
-      }
-    }
+    combos.push({ model, useUsage: false, brand });
   }
-
+  if (usage && brand) {
+    combos.push({ model: null, useUsage: true, brand });
+  }
   if (model) {
-    for (const cfg of variants) {
-      const candidate = buildBottomLine(payload, {
-        ...cfg,
-        model,
-        brand: null,
-        noColor,
-        env,
-        compactLimit,
-      });
-      if (displayWidth(candidate) <= terminalWidth) {
-        return candidate;
-      }
-    }
+    combos.push({ model, useUsage: false, brand: null });
+  }
+  if (usage) {
+    combos.push({ model: null, useUsage: true, brand: null });
+  }
+  if (brand) {
+    combos.push({ model: null, useUsage: false, brand });
   }
 
-  if (brand) {
-    for (const cfg of variants) {
-      const candidate = buildBottomLine(payload, {
-        ...cfg,
-        model: null,
-        brand,
-        noColor,
-        env,
-        compactLimit,
-      });
-      if (displayWidth(candidate) <= terminalWidth) {
-        return candidate;
+  for (const combo of combos) {
+    const activeUsages = combo.useUsage ? usageVariants : [null];
+    for (const activeUsage of activeUsages) {
+      for (const cfg of variants) {
+        const candidate = buildBottomLine(payload, {
+          ...cfg,
+          model: combo.model,
+          usage: activeUsage,
+          brand: combo.brand,
+          noColor,
+          env,
+          compactLimit,
+        });
+        if (displayWidth(candidate) <= terminalWidth) {
+          return candidate;
+        }
       }
     }
   }
@@ -137,6 +177,7 @@ function renderResponsiveBottomLine(
     fallback = buildBottomLine(payload, {
       ...cfg,
       model: null,
+      usage: null,
       brand: null,
       noColor,
       env,
@@ -157,6 +198,8 @@ function tryBuildPixelLayout(
     contextBarWidth,
     showTokens,
     model,
+    usage,
+    compactUsage,
     pixelBrand,
     lineGap,
     terminalWidth,
@@ -170,6 +213,7 @@ function tryBuildPixelLayout(
   const sepWidth = displayWidth(sep);
   const quotaWidths = quotaBarWidth > 6 ? [quotaBarWidth, 6] : [quotaBarWidth];
   const bottomVariants = getWidthVariants(contextBarWidth, showTokens);
+  const usageVariants = getUsageVariants(usage, compactUsage);
 
   for (const qw of quotaWidths) {
     const candidateLine1 = renderQuotaLine(safePayload, {
@@ -184,34 +228,37 @@ function tryBuildPixelLayout(
 
     const w1 = displayWidth(candidateLine1);
 
-    for (const cfg of bottomVariants) {
-      const candidateLine2 = buildBottomLine(safePayload, {
-        ...cfg,
-        model,
-        brand: null,
-        noColor,
-        env,
-        compactLimit,
-      });
-      const w2 = displayWidth(candidateLine2);
-      const leftWidth = Math.max(w1, w2);
-      const totalWidth = leftWidth + sepWidth + pixelBrand.width;
+    for (const activeUsage of usageVariants) {
+      for (const cfg of bottomVariants) {
+        const candidateLine2 = buildBottomLine(safePayload, {
+          ...cfg,
+          model,
+          usage: activeUsage,
+          brand: null,
+          noColor,
+          env,
+          compactLimit,
+        });
+        const w2 = displayWidth(candidateLine2);
+        const leftWidth = Math.max(w1, w2);
+        const totalWidth = leftWidth + sepWidth + pixelBrand.width;
 
-      if (terminalWidth === 0 || totalWidth <= terminalWidth) {
-        const row0 = `${padRightWidth(candidateLine1, leftWidth)}${sep}${pixelBrand.rows[0]}`;
-        const row1 = `${' '.repeat(leftWidth)}${sep}${pixelBrand.rows[1]}`;
-        if (lineGap === 1) {
-          const row2 = `${padRightWidth(candidateLine2, leftWidth)}${sep}${pixelBrand.rows[2]}`;
-          return `${row0}\n${row1}\n${row2}`;
+        if (terminalWidth === 0 || totalWidth <= terminalWidth) {
+          const row0 = `${padRightWidth(candidateLine1, leftWidth)}${sep}${pixelBrand.rows[0]}`;
+          const row1 = `${' '.repeat(leftWidth)}${sep}${pixelBrand.rows[1]}`;
+          if (lineGap === 1) {
+            const row2 = `${padRightWidth(candidateLine2, leftWidth)}${sep}${pixelBrand.rows[2]}`;
+            return `${row0}\n${row1}\n${row2}`;
+          }
+          const row2 = `${' '.repeat(leftWidth)}${sep}${pixelBrand.rows[2]}`;
+          return [
+            row0,
+            row1,
+            row2,
+            ...Array(lineGap - 2).fill(' '),
+            candidateLine2,
+          ].join('\n');
         }
-        const row2 = `${' '.repeat(leftWidth)}${sep}${pixelBrand.rows[2]}`;
-        return [
-          row0,
-          row1,
-          row2,
-          ...Array(lineGap - 2).fill(' '),
-          candidateLine2,
-        ].join('\n');
       }
     }
   }
@@ -240,6 +287,11 @@ export function renderHud(payload, options = {}) {
       ? Boolean(options.showModel)
       : env.AGY_HUD_SHOW_MODEL !== '0';
 
+  const showUsage =
+    options.showUsage !== undefined
+      ? Boolean(options.showUsage)
+      : env.AGY_HUD_SHOW_USAGE !== '0';
+
   const quotaBarWidth = parsePositiveInt(
     options.quotaBarWidth ?? env.AGY_HUD_BAR_WIDTH_QUOTA,
     8
@@ -266,6 +318,10 @@ export function renderHud(payload, options = {}) {
   const compactLimit = options.compactLimit;
   const nowMs = options.nowMs ?? Date.now();
   const model = showModel ? renderModelSegment(safePayload, { noColor }) : null;
+  const usage = showUsage ? renderTokenUsageSegment(safePayload, { noColor }) : null;
+  const compactUsage = showUsage
+    ? renderTokenUsageSegment(safePayload, { noColor, compact: true })
+    : null;
 
   if (brandStyle === 'pixel' && !noColor && lineGap >= 1) {
     const pixelBrand = renderGooglePixelLogo({ noColor: false });
@@ -275,6 +331,8 @@ export function renderHud(payload, options = {}) {
         contextBarWidth,
         showTokens,
         model,
+        usage,
+        compactUsage,
         pixelBrand,
         lineGap,
         terminalWidth,
@@ -302,6 +360,8 @@ export function renderHud(payload, options = {}) {
     barWidth: contextBarWidth,
     showTokens,
     model,
+    usage,
+    compactUsage,
     brand: miniBrand,
     terminalWidth,
     noColor,

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { renderHud } from './lib/render.mjs';
 import { syncQuotaPayload } from './lib/quotaSync.mjs';
+import { attachTokenUsage } from './lib/tokenUsage.mjs';
 
 const DEMO_PAYLOAD = {
-  terminal_width: 128,
+  terminal_width: 144,
   model: {
     id: 'Gemini 4 Neon (High)',
     display_name: 'Gemini 4 Neon (High)',
@@ -31,6 +32,11 @@ const DEMO_PAYLOAD = {
     context_window_size: 1048576,
     used_percentage: 17.9,
   },
+  token_usage: {
+    mode: 'all',
+    window_8h: { total: 106_566_221 },
+    window_7d: { total: 1_442_531_556 },
+  },
   subagents: [],
   task_count: 0,
 };
@@ -49,6 +55,11 @@ function printHelp() {
       '  NO_COLOR=1                    Disable ANSI colors and render ASCII bars',
       '  AGY_HUD_SHOW_TOKENS=0         Hide token counts on Line 2',
       '  AGY_HUD_SHOW_MODEL=0          Hide active model and reasoning effort on Line 2',
+      '  AGY_HUD_SHOW_USAGE=0          Hide rolling 8h and 7d total token usage on Line 2',
+      '  AGY_HUD_USAGE_MODE=all        Rolling token counting mode: all (includes cache reads) or uncached',
+      '  AGY_HUD_BRAIN_DIR=...         Custom brain transcript directory (or delimiter-separated list)',
+      '  AGY_HUD_USAGE_CACHE_PATH=...  Override incremental token usage cache file path',
+      '  AGY_HUD_USAGE_SCAN_TTL=5      Minimum seconds between full brain directory scans (0 to disable)',
       '  AGY_HUD_COMPACT_LIMIT=512k    Auto-compaction ceiling used as 100% of the context bar: token count, 800K / 0.5M, 80%, or off for the raw model window',
       '                                (default 512k for larger models; also reads context_window.max_context_tokens and AGY_CLI_AUTO_COMPACT_OVERRIDE)',
       '  AGY_HUD_BAR_WIDTH_QUOTA=8     Width of each quota bar (default: 8)',
@@ -95,7 +106,7 @@ function printDemo() {
   process.stdout.write('=== Context Thresholds & Models ===\n');
   for (const sample of samples) {
     const samplePayload = {
-      terminal_width: 128,
+      terminal_width: 144,
       model: sample.model,
       quota: sample.lowQuota
         ? {
@@ -113,6 +124,11 @@ function printDemo() {
       context_window: {
         context_window_size: 1048576,
         used_percentage: sample.pct,
+      },
+      token_usage: {
+        mode: 'all',
+        window_8h: { total: 106_566_221 },
+        window_7d: { total: 1_442_531_556 },
       },
       subagents: sample.subagents,
       task_count: sample.task_count,
@@ -158,6 +174,7 @@ async function main() {
   }
 
   payload = syncQuotaPayload(payload);
+  payload = attachTokenUsage(payload);
   process.stdout.write(`${renderHud(payload)}\n`);
 }
 

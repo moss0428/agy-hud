@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { displayWidth, stripAnsi } from '../scripts/lib/ansi.mjs';
@@ -164,7 +167,7 @@ test('statusline.mjs CLI handles valid JSON, empty stdin, invalid JSON, and --de
   const outValid = execFileSync(process.execPath, [SCRIPT_PATH], {
     input: payload,
     encoding: 'utf8',
-    env: { ...process.env, NO_COLOR: '', AGY_HUD_QUOTA_SYNC: '0' },
+    env: { ...process.env, NO_COLOR: '', AGY_HUD_QUOTA_SYNC: '0', AGY_HUD_SHOW_USAGE: '0' },
   });
   assert.equal(outValid.trimEnd().split('\n').length, 3);
   assert.ok(outValid.includes('48;2;199;68;84'), 'piped stdout must keep TrueColor ANSI');
@@ -174,7 +177,7 @@ test('statusline.mjs CLI handles valid JSON, empty stdin, invalid JSON, and --de
   const outMini = execFileSync(process.execPath, [SCRIPT_PATH], {
     input: payload,
     encoding: 'utf8',
-    env: { ...process.env, NO_COLOR: '', AGY_HUD_BRAND: 'mini', AGY_HUD_QUOTA_SYNC: '0' },
+    env: { ...process.env, NO_COLOR: '', AGY_HUD_BRAND: 'mini', AGY_HUD_QUOTA_SYNC: '0', AGY_HUD_SHOW_USAGE: '0' },
   });
   assert.ok(stripAnsi(outMini).includes('│ Google'));
 
@@ -198,7 +201,12 @@ test('statusline.mjs CLI handles valid JSON, empty stdin, invalid JSON, and --de
       context_window: { context_window_size: 1000000, used_percentage: 40 },
     }),
     encoding: 'utf8',
-    env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '800K', AGY_HUD_QUOTA_SYNC: '0' },
+    env: {
+      ...process.env,
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '800K',
+      AGY_HUD_QUOTA_SYNC: '0',
+      AGY_HUD_SHOW_USAGE: '0',
+    },
   });
   assert.ok(stripAnsi(outOverride).includes('400k/800k'));
 
@@ -210,7 +218,149 @@ test('statusline.mjs CLI handles valid JSON, empty stdin, invalid JSON, and --de
   assert.ok(plainDemo.includes('Pixel Google'));
   assert.ok(plainDemo.includes('Gemini 4 Neon · High'));
   assert.ok(plainDemo.includes('Claude Opus 4.6 · Max'));
+  assert.ok(plainDemo.includes('Σ 8h 107M · 7d 1.44B'));
   assert.ok(plainDemo.includes('Normal (<70%)'));
   assert.ok(plainDemo.includes('Warning (>=70%)'));
   assert.ok(plainDemo.includes('Critical (>=90%)'));
+});
+
+test('renderHud places 8h/7d token usage after model across responsive widths and honors AGY_HUD_SHOW_USAGE=0', () => {
+  const payloadWithUsage = {
+    ...SAMPLE_PAYLOAD,
+    terminal_width: 144,
+    token_usage: {
+      mode: 'all',
+      window_8h: { total: 106_566_221 },
+      window_7d: { total: 1_442_531_556 },
+    },
+  };
+
+  // Wide (144 cols): keeps full context summary, model, usage, and 3-row pixel Google
+  const wide = renderHud(payloadWithUsage, { nowMs: 0 });
+  const wideLines = wide.split('\n');
+  assert.equal(wideLines.length, 3);
+  assert.equal(displayWidth(wideLines[0]), displayWidth(wideLines[1]));
+  assert.equal(displayWidth(wideLines[1]), displayWidth(wideLines[2]));
+  assert.ok(displayWidth(wideLines[0]) <= 144);
+  assert.match(
+    stripAnsi(wideLines[2]),
+    /^◕ 上下文 .*72%.* 369k\/512k │ ❖ 子代理  1  · ▸ 后台任务  2  │ ✦ Gemini 4 Argon · High │ Σ 8h 107M · 7d 1\.44B\s*│ .{27}$/
+  );
+  const pixelCols = wideLines.map((line) => line.split('│ ').pop() ?? '').join('\n');
+  assert.ok(!pixelCols.includes('\x1b[48;'), 'pixel Google must stay transparent');
+
+  // Medium-wide (128 cols): compresses context bar/tokens to preserve model, usage, and pixel Google
+  const medWide = renderHud({ ...payloadWithUsage, terminal_width: 128 }, { nowMs: 0 });
+  const medWideLines = medWide.split('\n');
+  assert.equal(medWideLines.length, 3);
+  for (const line of medWideLines) {
+    assert.ok(displayWidth(line) <= 128, `line exceeded 128 cols: ${stripAnsi(line)}`);
+  }
+  assert.match(stripAnsi(medWideLines[2]), /✦ Gemini 4 Argon · High │ Σ 8h 107M/);
+  assert.match(stripAnsi(medWideLines.join('\n')), /[▀▄█]/);
+
+  // Medium (100 cols): drops Google wordmark to preserve model and usage
+  const med = renderHud({ ...payloadWithUsage, terminal_width: 100 }, { nowMs: 0 });
+  const medLines = med.split('\n');
+  assert.equal(medLines.length, 3);
+  for (const line of medLines) {
+    assert.ok(displayWidth(line) <= 100, `line exceeded 100 cols: ${stripAnsi(line)}`);
+  }
+  const medBottom = stripAnsi(medLines[2]);
+  assert.ok(medBottom.includes('✦ Gemini 4 Argon · High'), medBottom);
+  assert.ok(medBottom.includes('Σ 8h 107M'), medBottom);
+  assert.ok(medBottom.includes('7d 1.44B'), medBottom);
+
+  // Narrow (48 cols): stays within 48 cols without overflow
+  const narrow = renderHud({ ...payloadWithUsage, terminal_width: 48 }, { nowMs: 0 });
+  for (const line of narrow.split('\n')) {
+    assert.ok(displayWidth(line) <= 48, `line exceeded 48 cols: ${stripAnsi(line)}`);
+  }
+
+  // AGY_HUD_SHOW_USAGE=0 hides usage cleanly with no empty divider
+  const hidden = renderHud(payloadWithUsage, {
+    nowMs: 0,
+    env: { AGY_HUD_SHOW_USAGE: '0', AGY_HUD_BRAND: 'mini', AGY_HUD_LINE_GAP: '0' },
+  });
+  const hiddenPlain = stripAnsi(hidden);
+  assert.ok(!hiddenPlain.includes('Σ'));
+  assert.ok(!hiddenPlain.includes('│ │'));
+  assert.match(hiddenPlain.split('\n')[1], /✦ Gemini 4 Argon · High │ Google$/);
+});
+
+test('statusline.mjs CLI aggregates real JSONL transcripts across AGY_HUD_BRAIN_DIR in all and uncached modes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-cli-usage-'));
+  try {
+    const brainA = path.join(root, 'cli-brain');
+    const brainB = path.join(root, 'ide-brain');
+    const cachePath = path.join(root, 'usage-cache.json');
+    const now = Date.now();
+
+    const makeConv = (brain, id, records) => {
+      const dir = path.join(brain, id, '.system_generated', 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'transcript.jsonl'),
+        records.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+    };
+
+    makeConv(brainA, 'conv-cli', [
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 10 * 60_000).toISOString(),
+        input_tokens: 2_000_000,
+        cache_read_tokens: 10_000_000,
+        output_tokens: 500_000,
+      },
+    ]);
+    makeConv(brainB, 'conv-ide', [
+      {
+        type: 'CHECKPOINT',
+        created_at: new Date(now - 2 * 86400_000).toISOString(),
+        input_tokens: 3_000_000,
+        cache_read_tokens: 20_000_000,
+        output_tokens: 500_000,
+      },
+    ]);
+
+    const stdinPayload = JSON.stringify({
+      terminal_width: 150,
+      model: { display_name: 'Gemini 4 Neon (High)', effort: 'high' },
+      quota: { 'gemini-5h': { remaining_fraction: 0.9, reset_in_seconds: 3600 } },
+      context_window: { context_window_size: 1000000, used_percentage: 10 },
+    });
+
+    const baseEnv = {
+      ...process.env,
+      NO_COLOR: '',
+      AGY_HUD_QUOTA_SYNC: '0',
+      AGY_HUD_USAGE_SCAN_TTL: '0',
+      AGY_HUD_BRAIN_DIR: `${brainA}${path.delimiter}${brainB}`,
+      AGY_HUD_USAGE_CACHE_PATH: cachePath,
+    };
+
+    const allOut = stripAnsi(
+      execFileSync(process.execPath, [SCRIPT_PATH], {
+        input: stdinPayload,
+        encoding: 'utf8',
+        env: baseEnv,
+      })
+    );
+    // 8h: 12.5M, 7d: 12.5M + 23.5M = 36M
+    assert.ok(allOut.includes('✦ Gemini 4 Neon · High │ Σ 8h 12.5M · 7d 36M'), allOut);
+
+    const uncachedOut = stripAnsi(
+      execFileSync(process.execPath, [SCRIPT_PATH], {
+        input: stdinPayload,
+        encoding: 'utf8',
+        env: { ...baseEnv, AGY_HUD_USAGE_MODE: 'uncached' },
+      })
+    );
+    // 8h uncached: 2.5M, 7d uncached: 2.5M + 3.5M = 6M
+    assert.ok(uncachedOut.includes('✦ Gemini 4 Neon · High │ Σ 8h 2.5M · 7d 6M'), uncachedOut);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
